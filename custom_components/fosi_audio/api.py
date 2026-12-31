@@ -23,13 +23,12 @@ from typing import Any
 from urllib.parse import quote
 
 import aiohttp
+from yarl import URL
 
 _LOGGER = logging.getLogger(__name__)
 
-# Identity nodes, in preference order per field. Only settings:/deviceName and
-# settings:/system/productName are confirmed on hardware; the rest are
-# best-effort and every one of them is allowed to be absent. Node names differ
-# between StreamSDK builds, so nothing here may be treated as required.
+# Identity nodes in preference order. Node names vary between firmware
+# versions, so every individual field is optional.
 IDENTITY_PATHS: dict[str, tuple[str, ...]] = {
     "model": ("settings:/system/productName", "settings:/system/modelName"),
     "manufacturer": ("settings:/system/manufacturer",),
@@ -87,7 +86,7 @@ def decode(value: Any) -> Any:
     if not isinstance(value, dict):
         return value
     kind = value.get("type")
-    if kind and kind in value:
+    if isinstance(kind, str) and kind in value:
         return value[kind]
     return value
 
@@ -101,6 +100,10 @@ class NsdkClient:
         session: aiohttp.ClientSession,
         timeout: float = 6.0,
     ) -> None:
+        # Zeroconf provides bare IPv6 addresses. Brackets are required in
+        # both the API URL and the device's configuration URL.
+        if host.count(":") > 1 and not host.startswith("["):
+            host = f"[{host}]"
         self._host = host
         self._base = f"http://{host}/api"
         self._session = session
@@ -120,8 +123,9 @@ class NsdkClient:
         """
         message = body[:200]
         try:
-            error = json.loads(body).get("error", {})
-            message = f"{error.get('name')}: {error.get('message')}"
+            error = json.loads(body).get("error")
+            if isinstance(error, dict):
+                message = f"{error.get('name')}: {error.get('message')}"
         except (ValueError, AttributeError):
             pass  # body was not the JSON envelope; keep the raw excerpt
         if "invalidPath" in message or "does not exist" in message:
@@ -137,25 +141,40 @@ class NsdkClient:
         timeout = aiohttp.ClientTimeout(total=timeout or self._timeout)
         try:
             if payload is None:
-                resp = await self._session.get(url, timeout=timeout)
+                # The query has already been encoded by _url. Passing a str
+                # lets yarl rewrite %3A and %2F before the request is sent.
+                resp = await self._session.get(
+                    URL(url, encoded=True), timeout=timeout, allow_redirects=False
+                )
             else:
-                resp = await self._session.post(url, json=payload, timeout=timeout)
+                # A 307/308 redirect would replay a possibly non-idempotent action.
+                resp = await self._session.post(
+                    url, json=payload, timeout=timeout, allow_redirects=False
+                )
 
             async with resp:
                 body = await resp.text()
 
-                if resp.status >= 400:
+                if resp.status >= 300:
                     raise self._error_for(resp.status, body)
 
                 if not body.strip():
                     return None
                 try:
-                    return json.loads(body)
+                    reply = json.loads(body)
                 except ValueError as exc:
-                    raise NsdkError(f"non-JSON reply: {body[:200]}") from exc
+                    raise NsdkError("Non-JSON response from device") from exc
+                if isinstance(reply, dict) and isinstance(reply.get("error"), dict):
+                    raise self._error_for(resp.status, body)
+                return reply
 
+        except UnicodeError as exc:
+            raise NsdkError("Invalid text in device response") from exc
+        except ValueError as exc:
+            raise NsdkError("Invalid device URL or response") from exc
         except (aiohttp.ClientError, TimeoutError) as exc:
-            raise NsdkConnectionError(f"{self._host} unreachable: {exc}") from exc
+            detail = str(exc) or type(exc).__name__
+            raise NsdkConnectionError(f"{self._host} unreachable: {detail}") from exc
 
     def _url(self, endpoint: str, params: dict[str, str]) -> str:
         params = dict(params)
@@ -163,8 +182,6 @@ class NsdkClient:
         params["_nocache"] = str(int(time.time() * 1000))
         # encodeURIComponent semantics, as nsdk-api.js uses: node paths carry
         # ':' and '/' and the device's parser expects them percent-encoded.
-        # yarl preserves existing valid %XX sequences, so this is not
-        # double-encoded when aiohttp parses the URL.
         query = "&".join(f"{k}={quote(str(v), safe='')}" for k, v in params.items())
         return f"{self._base}{endpoint}?{query}"
 
@@ -212,7 +229,9 @@ class NsdkClient:
         failure. Deliberately does not use self._timeout.
         """
         return await self._request(
-            self._url("/event/pollQueue", {"queueId": queue_id, "timeout": timeout_ms}),
+            self._url(
+                "/event/pollQueue", {"queueId": queue_id, "timeout": str(timeout_ms)}
+            ),
             timeout=timeout_ms / 1000 + POLL_TIMEOUT_MARGIN,
         )
 
@@ -235,8 +254,14 @@ class NsdkClient:
     async def read(self, path: str) -> Any:
         """Read the `value` role of a node."""
         data = await self.get_data(path, "value")
-        if isinstance(data, list) and data:
-            return decode(data[0])
+        if data is None or data == []:
+            raise NsdkError(f"Empty getData reply for {path}")
+        if isinstance(data, list):
+            data = data[0]
+        if isinstance(data, dict) and "type" in data:
+            kind = data["type"]
+            if not isinstance(kind, str) or kind not in data:
+                raise NsdkError(f"Malformed value for {path}")
         return decode(data)
 
     async def write(self, path: str, value: Any) -> Any:
@@ -293,5 +318,5 @@ class NsdkClient:
             raise NsdkUnsupportedError(
                 "responded, but exposes no known StreamSDK node"
             )
-        _LOGGER.debug("Identified %s as %r", self._host, info)
+        _LOGGER.debug("Identified %s as %s", self._host, info.get("model"))
         return info

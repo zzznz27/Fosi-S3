@@ -13,7 +13,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import NsdkClient, NsdkError, NsdkUnsupportedError
-from .const import DEFAULT_SCAN_INTERVAL
+from .const import DEFAULT_SCAN_INTERVAL, DOMAIN
 from .coordinator import FosiCoordinator
 from .events import FosiEventListener
 
@@ -68,41 +68,36 @@ async def async_setup_entry(hass: HomeAssistant, entry: FosiConfigEntry) -> bool
     # Push updates. Polling stays on underneath as a safety net, so a stream
     # that dies silently degrades to slow rather than freezing the entities.
     listener = FosiEventListener(coordinator, client)
-    listener.start()
-
-    _async_remove_stale_entities(hass, entry)
-
     entry.runtime_data = FosiRuntimeData(
         client=client, coordinator=coordinator, listener=listener
     )
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    _async_remove_stale_entities(hass, entry)
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
+    # Own a queue only after all platforms have loaded successfully.
+    listener.start()
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: FosiConfigEntry) -> bool:
     """Unload a config entry."""
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        return False
     await entry.runtime_data.listener.async_stop()
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    return True
 
 
 @callback
 def _async_remove_stale_entities(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Drop entities from platforms this integration no longer provides.
-
-    Home Assistant keeps registry entries for entities that stop being
-    created, so they linger as unavailable rows forever. The like/dislike
-    buttons were removed in 0.5.0 and would otherwise haunt every device page
-    that ever ran a build containing them.
-    """
+    """Remove only this entry's retired buttons, preserving unknown platforms."""
     registry = er.async_get(hass)
-    live = {platform.value for platform in PLATFORMS}
+    retired = {entry.entry_id + suffix for suffix in REMOVED_ENTITY_SUFFIXES}
     for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
-        dead_platform = entity.domain not in live
-        # Named as well as domain-checked, so an entity that goes away while
-        # its platform stays is still swept.
-        dead_entity = entity.unique_id.endswith(REMOVED_ENTITY_SUFFIXES)
-        if dead_platform or dead_entity:
+        if (
+            entity.platform == DOMAIN
+            and entity.domain == Platform.BUTTON
+            and entity.unique_id in retired
+        ):
             _LOGGER.debug("Removing stale entity %s", entity.entity_id)
             registry.async_remove(entity.entity_id)
 

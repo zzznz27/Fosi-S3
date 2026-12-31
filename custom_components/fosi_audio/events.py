@@ -1,9 +1,7 @@
 """Push updates via the device's event queue.
 
-The nSDK exposes a subscribe-and-long-poll API. Subscribing to the nodes we
-would otherwise poll turns a 15-second worst case into roughly 130 ms,
-measured on hardware, and it covers changes the device makes on its own -
-a track advancing, or someone using the remote.
+Subscriptions provide timely updates for track changes and remote control
+actions between periodic polls.
 
     POST /api/event/modifyQueue  {queueId, subscribe[], unsubscribe[]}
     GET  /api/event/pollQueue?queueId=&timeout=
@@ -26,7 +24,8 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from .api import NsdkClient, NsdkError, decode
-from .const import POLL_PATHS
+from .const import DEFAULT_VOLUME_STEPS, POLL_PATHS
+from .values import valid_value
 
 if TYPE_CHECKING:
     from .coordinator import FosiCoordinator
@@ -41,6 +40,8 @@ POLL_TIMEOUT_MS = 30000
 # blip recovers quickly.
 BACKOFF_START = 1.0
 BACKOFF_MAX = 60.0
+RELEASE_TIMEOUT = 2.0
+MIN_EMPTY_POLL_INTERVAL = 1.0
 
 SUBSCRIBE_TYPE = "itemWithValue"
 
@@ -68,12 +69,18 @@ class FosiEventListener:
         self._coordinator = coordinator
         self._client = client
         self._task: asyncio.Task | None = None
+        self.subscribed = False
+        self.failures = 0
         # Reverse of POLL_PATHS, so an event path maps back to a data key.
         self._paths = {path: key for key, path in POLL_PATHS.items()}
 
     def start(self) -> None:
-        self._task = self._coordinator.hass.async_create_background_task(
-            self._run(), name=f"fosi_audio events {self._client.host}"
+        if self._task is not None and not self._task.done():
+            return
+        self._task = self._coordinator.config_entry.async_create_background_task(
+            self._coordinator.hass,
+            self._run(),
+            name=f"fosi_audio events {self._client.host}",
         )
 
     async def async_stop(self) -> None:
@@ -95,81 +102,88 @@ class FosiEventListener:
         """Whether a queue created at `created` is due to be recycled."""
         return now - created >= QUEUE_MAX_AGE
 
-    async def _release(self, queue_id: str) -> None:
+    async def _release(
+        self, queue_id: str, subscriptions: list[dict[str, str]]
+    ) -> None:
         """Unsubscribe a queue we are about to abandon.
 
         Best effort only - it is being dropped either way, and a queue the
         device has already forgotten will refuse this. Worth attempting so
         recycled queues do not pile up on a small embedded webserver.
         """
-        with contextlib.suppress(Exception):
-            await self._client.modify_queue(queue_id, [], self._subscriptions)
+        try:
+            async with asyncio.timeout(RELEASE_TIMEOUT):
+                await self._client.modify_queue(queue_id, [], subscriptions)
+        except Exception:
+            # A closed HTTP session during shutdown can raise RuntimeError.
+            # Never let cleanup replace the task's pending cancellation.
+            _LOGGER.debug("%s: queue cleanup failed", self._client.host, exc_info=True)
 
     async def _run(self) -> None:
         """Subscribe, then long-poll forever, re-subscribing on failure."""
         backoff = BACKOFF_START
-        queue_id: str | None = None
-        created = 0.0
-
         while True:
+            dead_paths = self._coordinator.dead_paths
+            subscriptions = [
+                sub for sub in self._subscriptions if sub["path"] not in dead_paths
+            ]
             try:
-                if queue_id is not None and self.expired(created, time.monotonic()):
-                    _LOGGER.debug(
-                        "%s: recycling event queue %s", self._client.host, queue_id
-                    )
-                    await self._release(queue_id)
-                    queue_id = None
-
-                if queue_id is None:
-                    queue_id = await self._client.modify_queue(
-                        "", self._subscriptions
-                    )
+                if not subscriptions:
+                    raise NsdkError("Waiting for device paths to recover")
+                queue_id = await self._client.modify_queue("", subscriptions)
+                self.subscribed = True
+                try:
                     created = time.monotonic()
-                    _LOGGER.debug(
-                        "%s: event queue %s subscribed to %d nodes",
-                        self._client.host,
-                        queue_id,
-                        len(self._subscriptions),
-                    )
-
-                events = await self._client.poll_queue(queue_id, POLL_TIMEOUT_MS)
-                backoff = BACKOFF_START
-                if events:
-                    self._apply(events)
-
-            except asyncio.CancelledError:
-                raise
+                    # An idle player may not send a new event after reconnecting.
+                    if self.failures and not self._coordinator.last_update_success:
+                        await self._coordinator.async_request_refresh()
+                    while not self.expired(created, time.monotonic()):
+                        started = time.monotonic()
+                        events = await self._client.poll_queue(
+                            queue_id, POLL_TIMEOUT_MS
+                        )
+                        if events is not None and not isinstance(events, list):
+                            raise NsdkError("Invalid pollQueue reply")
+                        if not events or not self._apply(events):
+                            # Some firmware returns empty immediately on expiry.
+                            # Avoid spinning on the device or starving the HA loop.
+                            elapsed = time.monotonic() - started
+                            if elapsed < MIN_EMPTY_POLL_INTERVAL:
+                                await asyncio.sleep(MIN_EMPTY_POLL_INTERVAL - elapsed)
+                        backoff = BACKOFF_START
+                finally:
+                    self.subscribed = False
+                    await self._release(queue_id, subscriptions)
+                continue  # Scheduled queue rotation needs no backoff.
             except NsdkError as exc:
-                # Drop the queue: the device forgets it across a reboot or a
-                # network drop, and polling a stale id never recovers.
-                queue_id = None
                 _LOGGER.debug(
                     "%s: event stream failed (%s); retrying in %.0fs",
                     self._client.host,
                     exc,
                     backoff,
                 )
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, BACKOFF_MAX)
             except Exception:  # noqa: BLE001 - a background task must not die
-                queue_id = None
                 _LOGGER.exception(
                     "%s: unexpected error in event stream; retrying in %.0fs",
                     self._client.host,
                     backoff,
                 )
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, BACKOFF_MAX)
+            self.failures += 1
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, BACKOFF_MAX)
 
-    def _apply(self, events: Any) -> None:
-        """Turn a batch of events into a coordinator update."""
-        updates = self.parse(events, self._paths)
+    def _apply(self, events: Any) -> bool:
+        """Publish a batch and indicate whether it contained usable state."""
+        updates = self.parse(events, self._paths, self._coordinator.volume_steps)
         if updates:
             _LOGGER.debug("%s: pushed %s", self._client.host, list(updates))
             self._coordinator.apply_update(**updates)
+        return bool(updates)
 
     @staticmethod
-    def parse(events: Any, paths: dict[str, str]) -> dict[str, Any]:
+    def parse(
+        events: Any, paths: dict[str, str], volume_steps: int = DEFAULT_VOLUME_STEPS
+    ) -> dict[str, Any]:
         """Extract {data key: value} from a pollQueue reply.
 
         Events for paths we do not track are ignored rather than dropped
@@ -181,8 +195,13 @@ class FosiEventListener:
         for event in events:
             if not isinstance(event, dict):
                 continue
-            key = paths.get(event.get("path"))
+            path = event.get("path")
+            if not isinstance(path, str):
+                continue
+            key = paths.get(path)
             if key is None or "itemValue" not in event:
                 continue
-            updates[key] = decode(event["itemValue"])
+            value = decode(event["itemValue"])
+            if valid_value(key, value, volume_steps):
+                updates[key] = value
         return updates

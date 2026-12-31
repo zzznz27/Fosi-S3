@@ -15,7 +15,7 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.core import HomeAssistant
 
 from . import FosiConfigEntry
-from .const import POLL_PATHS
+from .const import CONF_SOURCES, POLL_PATHS
 
 # The serial and MAC identify the owner's specific unit, and deviceName is
 # often a room or a person. None of it is needed to debug node paths.
@@ -28,11 +28,17 @@ async def async_get_config_entry_diagnostics(
     """Dump what the device told us, minus anything identifying."""
     coordinator = entry.runtime_data.coordinator
     data = dict(coordinator.data or {})
-    player = data.get("player") if isinstance(data.get("player"), dict) else {}
+    # Raw player data can include track names, artwork URLs and session IDs.
+    raw = data.pop("player", None)
+    player = raw if isinstance(raw, dict) else {}
+    controls = player.get("controls")
+    options = dict(entry.options)
+    sources = options.pop(CONF_SOURCES, None)
 
     return {
         "entry": {
-            "options": dict(entry.options),
+            "options": options,
+            "custom_source_count": len(sources) if isinstance(sources, dict) else 0,
             # Host is a private LAN address, but redact it anyway - it says
             # something about the reporter's network and nothing about the bug.
             "host_configured": bool(entry.data.get("host")),
@@ -42,7 +48,10 @@ async def async_get_config_entry_diagnostics(
         "polled": async_redact_data(data, REDACT),
         # Pulled out because it is the first thing to look at: it decides
         # which transport features are offered.
-        "controls": player.get("controls"),
+        "controls": (
+            {key: bool(value) for key, value in controls.items()}
+            if isinstance(controls, dict) else None
+        ),
         "player_state": player.get("state"),
         "volume": {
             "steps": coordinator.volume_steps,
@@ -57,9 +66,18 @@ async def async_get_config_entry_diagnostics(
         },
         "paths": {
             "polled": POLL_PATHS,
-            # A node in here returned invalidPath and is not asked for again,
-            # which is the usual reason a feature is silently missing.
-            "dead": sorted(coordinator._dead_paths),
+            # These paths are waiting for the next periodic probe.
+            "dead": sorted(coordinator.dead_paths),
+        },
+        "last_poll": {
+            "successful_reads": coordinator.last_poll_reads,
+            "failed_keys": list(coordinator.last_poll_errors),
+            "failure_types": coordinator.last_poll_errors,
+            "truncated": coordinator.last_poll_truncated,
+        },
+        "events": {
+            "subscribed": entry.runtime_data.listener.subscribed,
+            "failures_since_setup": entry.runtime_data.listener.failures,
         },
         "last_update_success": coordinator.last_update_success,
     }

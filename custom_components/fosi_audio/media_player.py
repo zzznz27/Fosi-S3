@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import math
+import time
 from datetime import datetime
 from typing import Any
 
@@ -37,11 +40,12 @@ from .const import (
     VOLUME_PATH,
 )
 from .coordinator import FosiCoordinator
-from .entity import FosiSourceEntity
+from .entity import FosiSourceEntity, player_metadata
+from .values import valid_value
 
-# All I/O goes through the coordinator, so HA need not serialise
-# entity updates.
+# Commands share a per-device lock across all platforms.
 PARALLEL_UPDATES = 0
+VOLUME_SETTLE_SECONDS = 0.65
 
 STATE_MAP: dict[str, MediaPlayerState] = {
     PLAYER_STATE_PLAYING: MediaPlayerState.PLAYING,
@@ -68,19 +72,17 @@ def dig(node: Any, *keys: str) -> Any:
     return node
 
 
-def clean(value: Any) -> Any:
+def clean(value: Any) -> str | None:
     """Empty strings render as blank rows on the media card - drop them.
 
     albumArtist comes back as "" on a live Cast stream.
     """
-    if isinstance(value, str) and not value.strip():
-        return None
-    return value
+    return value if isinstance(value, str) and value.strip() else None
 
 
 def ms_to_seconds(value: Any) -> float | None:
     """Device reports milliseconds; Home Assistant wants seconds."""
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
+    if type(value) not in (int, float) or not 0 <= value <= 2**63 - 1:
         return None
     return value / 1000
 
@@ -104,6 +106,7 @@ class FosiMediaPlayer(FosiSourceEntity, MediaPlayerEntity):
 
     _attr_name = None  # use the device name
     _attr_media_content_type = MediaType.MUSIC
+    _volume_settle_until = 0.0
 
     def __init__(self, coordinator: FosiCoordinator, entry: FosiConfigEntry) -> None:
         super().__init__(coordinator, entry)
@@ -138,7 +141,7 @@ class FosiMediaPlayer(FosiSourceEntity, MediaPlayerEntity):
 
     @property
     def _metadata(self) -> dict[str, Any]:
-        return dig(self._player, "trackRoles", "mediaData", "metaData") or {}
+        return player_metadata(self._player)
 
     # ------------------------------------------------------------ properties
 
@@ -162,10 +165,12 @@ class FosiMediaPlayer(FosiSourceEntity, MediaPlayerEntity):
         # "Play mode is not supported". Confirmed on hardware.
         controls = self._controls
         # One verb serves both directions, so "pause" grants PLAY and PAUSE.
-        if controls.get(CONTROL_KEY_PAUSE) or controls.get(CONTROL_KEY_PLAY):
+        if controls.get(CONTROL_KEY_PAUSE):
             features |= (
                 MediaPlayerEntityFeature.PLAY | MediaPlayerEntityFeature.PAUSE
             )
+        elif controls.get(CONTROL_KEY_PLAY):
+            features |= MediaPlayerEntityFeature.PLAY
         if controls.get(CONTROL_KEY_NEXT):
             features |= MediaPlayerEntityFeature.NEXT_TRACK
         if controls.get(CONTROL_KEY_PREVIOUS):
@@ -191,7 +196,7 @@ class FosiMediaPlayer(FosiSourceEntity, MediaPlayerEntity):
         CoordinatorEntity already reports the entity unavailable when polling
         fails, so there is no off state to represent.
         """
-        return STATE_MAP.get(self._player.get("state"), MediaPlayerState.ON)
+        return STATE_MAP.get(clean(self._player.get("state")), MediaPlayerState.ON)
 
     @property
     def source_list(self) -> list[str]:
@@ -288,17 +293,26 @@ class FosiMediaPlayer(FosiSourceEntity, MediaPlayerEntity):
     async def async_media_play(self) -> None:
         # "pause" is a toggle, so playing again would pause. Guard on state to
         # keep the service idempotent.
-        if self.state is MediaPlayerState.PLAYING:
-            return
-        verb = CONTROL_PLAY if CONTROL_KEY_PLAY in self._controls else CONTROL_TOGGLE
-        await self._async_control(control=verb)
-        self._optimistic_state(MediaPlayerState.PLAYING)
+        async with self.coordinator.command_lock:
+            if self.state is MediaPlayerState.PLAYING:
+                return
+            if not (self._controls.get(CONTROL_KEY_PLAY)
+                    or self._controls.get(CONTROL_KEY_PAUSE)):
+                raise HomeAssistantError("Play is unavailable for the current source")
+            verb = (
+                CONTROL_PLAY if self._controls.get(CONTROL_KEY_PLAY) else CONTROL_TOGGLE
+            )
+            await self._async_control(control=verb)
+            self._optimistic_state(MediaPlayerState.PLAYING)
 
     async def async_media_pause(self) -> None:
-        if self.state is not MediaPlayerState.PLAYING:
-            return
-        await self._async_control(control=CONTROL_TOGGLE)
-        self._optimistic_state(MediaPlayerState.PAUSED)
+        async with self.coordinator.command_lock:
+            if self.state is not MediaPlayerState.PLAYING:
+                return
+            if not self._controls.get(CONTROL_KEY_PAUSE):
+                raise HomeAssistantError("Pause is unavailable for the current source")
+            await self._async_control(control=CONTROL_TOGGLE)
+            self._optimistic_state(MediaPlayerState.PAUSED)
 
     async def async_turn_off(self) -> None:
         """End the streaming session.
@@ -310,27 +324,34 @@ class FosiMediaPlayer(FosiSourceEntity, MediaPlayerEntity):
         await self.async_media_stop()
 
     async def async_media_stop(self) -> None:
-        await self._async_control(control=CONTROL_STOP)
-        self._optimistic_state(MediaPlayerState.IDLE)
+        async with self.coordinator.command_lock:
+            await self._async_control(control=CONTROL_STOP)
+            self._optimistic_state(MediaPlayerState.IDLE)
 
     async def async_media_next_track(self) -> None:
-        await self._async_control(control=CONTROL_NEXT)
+        async with self.coordinator.command_lock:
+            await self._async_control(control=CONTROL_NEXT)
 
     async def async_media_previous_track(self) -> None:
-        await self._async_control(control=CONTROL_PREVIOUS)
+        async with self.coordinator.command_lock:
+            await self._async_control(control=CONTROL_PREVIOUS)
 
     async def async_select_source(self, source: str) -> None:
         await self._async_apply_source(source)
 
     async def async_mute_volume(self, mute: bool) -> None:
-        try:
-            await self.coordinator.client.write(MUTE_PATH, mute)
-        except NsdkError as exc:
-            raise HomeAssistantError(f"Could not set mute: {exc}") from exc
-        self.coordinator.apply_optimistic(mute=mute)
+        async with self.coordinator.command_lock:
+            try:
+                await self.coordinator.client.write(MUTE_PATH, mute)
+            except NsdkError as exc:
+                raise HomeAssistantError(f"Could not set mute: {exc}") from exc
+            self.coordinator.apply_optimistic(mute=mute)
 
     async def async_set_volume_level(self, volume: float) -> None:
-        await self._async_write_volume(self.coordinator.level_to_volume(volume))
+        if not math.isfinite(volume) or not 0 <= volume <= 1:
+            raise HomeAssistantError("Invalid volume level")
+        async with self.coordinator.command_lock:
+            await self._async_write_volume(self.coordinator.level_to_volume(volume))
 
     async def async_volume_up(self) -> None:
         await self._step(1)
@@ -338,19 +359,43 @@ class FosiMediaPlayer(FosiSourceEntity, MediaPlayerEntity):
     async def async_volume_down(self) -> None:
         await self._step(-1)
 
+    async def _read_volume(self) -> int:
+        """Require a live device reading before calculating an absolute target."""
+        co = self.coordinator
+        revision = co.volume_push_id
+        try:
+            current = await co.client.read(VOLUME_PATH)
+        except NsdkError as exc:
+            raise HomeAssistantError("Could not verify current volume") from exc
+        if revision != co.volume_push_id:
+            current = co.data.get("volume")
+        if not valid_value("volume", current, co.volume_steps):
+            raise HomeAssistantError("Device returned an invalid volume")
+        return current
+
     async def _step(self, direction: int) -> None:
-        """Move one step along the device's own volume scale."""
-        current = self.coordinator.data.get("volume")
-        if current is None:
-            return
-        await self._async_write_volume(
-            max(0, min(self.coordinator.volume_steps, current + direction))
-        )
+        """Never derive a relative step solely from cached or optimistic state."""
+        async with self.coordinator.command_lock:
+            co = self.coordinator
+            current = await self._read_volume()
+            # The device can take about half a second to reflect the previous
+            # command. If it still disagrees, wait once and use the latest read.
+            remaining = self._volume_settle_until - time.monotonic()
+            if remaining > 0 and current != co.data.get("volume"):
+                await asyncio.sleep(remaining)
+                current = await self._read_volume()
+            target = max(0, min(co.volume_steps, current + direction))
+            if target == current:
+                co.apply_update(volume=current)
+                return
+            await self._async_write_volume(target)
 
     async def _async_write_volume(self, target: int) -> None:
+        revision = self.coordinator.volume_push_id
         try:
             await self.coordinator.client.write(VOLUME_PATH, target)
         except NsdkError as exc:
             raise HomeAssistantError(f"Could not set volume: {exc}") from exc
-        # The device reflects a write ~0.5s late, so never re-read here.
-        self.coordinator.apply_optimistic(volume=target)
+        self._volume_settle_until = time.monotonic() + VOLUME_SETTLE_SECONDS
+        if revision == self.coordinator.volume_push_id:
+            self.coordinator.apply_optimistic(volume=target)

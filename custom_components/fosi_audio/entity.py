@@ -261,4 +261,5 @@ class FosiSourceEntity(FosiEntity):
         spec = self._sources.get(name)
         if spec is None:
             raise HomeAssistantError(f"Unknown source {name!r}")
-        await async_apply_source(self.coordinator, spec, name)
+        async with self.coordinator.command_lock:
+            await async_apply_source(self.coordinator, spec, name)

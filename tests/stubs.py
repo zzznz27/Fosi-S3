@@ -7,7 +7,7 @@ without a Home Assistant install.
 import sys
 import types
 from dataclasses import dataclass
-from enum import IntFlag
+from enum import IntFlag, StrEnum
 
 
 def _mod(name, **attrs):
@@ -29,8 +29,11 @@ class ClientTimeout:
     def __init__(self, total=None): self.total = total
 class ClientSession: ...
 
-_mod("aiohttp", ClientError=ClientError, ClientTimeout=ClientTimeout,
-     ClientSession=ClientSession)
+if "aiohttp" not in sys.modules:
+    _mod("aiohttp", ClientError=ClientError, ClientTimeout=ClientTimeout,
+         ClientSession=ClientSession)
+if "yarl" not in sys.modules:
+    _mod("yarl", URL=lambda url, **kwargs: url)
 
 
 # -------------------------------------------------------------- voluptuous
@@ -51,7 +54,7 @@ _mod("voluptuous", Schema=Schema, Required=Required, All=All, Coerce=Coerce,
 
 
 # --------------------------------------------------------- homeassistant.*
-class Platform:
+class Platform(StrEnum):
     BUTTON = "button"
     MEDIA_PLAYER = "media_player"
     NUMBER = "number"
@@ -68,6 +71,9 @@ class ConfigEntry(_Generic):
     def __init__(self, entry_id="e1", title="S3", data=None, options=None):
         self.entry_id, self.title = entry_id, title
         self.data, self.options = data or {}, options or {}
+
+    def async_create_background_task(self, hass, target, name):
+        return hass.async_create_background_task(target, name=name)
 
 class ConfigFlowResult(dict): ...
 class ConfigFlow:
@@ -97,6 +103,7 @@ class DataUpdateCoordinator(_Generic):
         self.refreshes = 0
     async def async_request_refresh(self): self.refreshes += 1
     def async_set_updated_data(self, data): self.data = data
+    def async_update_listeners(self): pass
 
 class CoordinatorEntity(_Generic):
     def __init__(self, coordinator): self.coordinator = coordinator
