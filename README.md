@@ -7,6 +7,10 @@
 
 Local control for the Fosi Audio S3 network streamer over its own HTTP API.
 
+Version 1.5.5 improves recovery from partial reads, idle event handling,
+volume steps and playback position when switching streams.
+See the [test results and verification steps](STABILITY_REVIEW.md).
+
 The S3 already reaches Home Assistant through Cast and AirPlay, which give you
 transport and volume for whatever they are streaming. Neither can **switch the
 physical input** — HDMI eARC, optical, line in or Bluetooth. That is the gap
@@ -42,6 +46,10 @@ Protocol and service are separate facts, and the device reports both. Casting
 Apple Music reads as protocol "Google Cast", service "Apple Music". AirPlay
 names no app, so the service is genuinely unknown there while the protocol
 still reports.
+
+When the S3 reports an unknown position (`playTime = -1`), Home Assistant
+clears both the position and its timestamp. A stream change also clears
+the old position until the new stream reports one. Zero is valid.
 
 Cast, AirPlay, Roon and the Connect protocols seize the device when something
 streams to them, so they can be reported but not selected. The input select
@@ -181,7 +189,9 @@ supplied; it never overwrites something newer.
 or the other, never both: it hides the - and + buttons whenever a slider is
 available. Turn this on to swap the slider for buttons that step the device's
 own volume scale one point at a time. The `volume_up` and `volume_down`
-services work either way.
+services work either way. Each step reads the current volume from the device.
+If that read fails, the command stops without writing a level. Rapid steps
+may take longer while the S3 applies the preceding change.
 
 **Source map** — the input list is configuration, so other StreamSDK hardware
 can be supported without touching code:
@@ -205,8 +215,17 @@ Leave the field blank to restore the defaults.
 
 ## Troubleshooting
 
-**Entities drop out.** Expected on wifi — the S3 sleeps its radio when idle. It
-has an RJ45, and Ethernet avoids this entirely.
+**Entities drop out.** Check `last_poll.failed_keys` and `last_poll.truncated`
+in diagnostics. A partial poll keeps the last known values of failed fields
+until a later read or event updates them. A poll with no usable readings
+and no concurrent updates marks the device unavailable. A valid event or
+successful poll restores availability.
+
+If updates lag, check `events.subscribed` and whether
+`events.failures_since_setup` keeps increasing. The listener renews its
+subscription periodically, so a single sample can catch a normal renewal.
+Compare `polls_since_setup.total`, `with_errors` and `failed_updates`
+across snapshots to distinguish a partial read from a failed update.
 
 **No log output.** If every line in `home-assistant.log` is WARNING or ERROR,
 your instance is filtering INFO:
@@ -218,10 +237,10 @@ logger:
 ```
 
 **Reporting a problem.** Download diagnostics from the device page (⋮ →
-**Download diagnostics**) and attach it to the issue. It lists which nodes
-answered, what the device said its current source supports, and which paths
-came back as non-existent — almost always the reason a feature is missing.
-Serial, MAC and the device name are redacted.
+**Download diagnostics**). Review the file before attaching it to an issue.
+It lists the current source's controls and paths the device reported as
+missing. The integration omits raw player metadata and custom source
+payloads and redacts the serial number, MAC and device name.
 
 ## Security
 
@@ -232,12 +251,26 @@ IoT VLAN, or set `authMode` to `setData`.
 
 ## Development
 
+Run each suite in its own Python process. The first two use Home Assistant
+stubs and the standard library. The HTTP tests use aiohttp on loopback
+and require no physical player.
+
 ```bash
 python tests/test_fosi.py
-ruff check custom_components tests
+python tests/test_stability.py
+python -m pip install aiohttp
+python tests/test_http.py
+ruff check custom_components tests tools
 ```
 
-The suite stubs Home Assistant, so it runs with no dependencies.
+For a read-only check of a physical S3, run the following from the
+repository root. Discovery uses local Cast mDNS. If several devices
+match, supply the player's local IPv4 address as the first argument.
+
+```bash
+python -m pip install zeroconf
+python tools/check_s3.py --cycles 3
+```
 
 ## License
 

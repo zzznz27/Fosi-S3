@@ -130,15 +130,27 @@ class FosiConfigFlow(ConfigFlow, domain=DOMAIN):
         devices. So confirm over the nSDK API before showing the user
         anything; an abort here never reaches the UI.
         """
-        host = str(discovery_info.host)
+        # Prefer the LAN IPv4 address on dual-stack Cast advertisements.
+        host = next(
+            (str(ip) for ip in discovery_info.ip_addresses if ip.version == 4),
+            str(discovery_info.host),
+        )
         info, error = await self._async_probe(host)
         if error:
             return self.async_abort(reason=error)
 
         mac = info.get("mac")
         await self.async_set_unique_id(dr.format_mac(str(mac)) if mac else host)
-        # Also follows the device to a new address if DHCP moved it.
-        self._abort_if_unique_id_configured(updates={CONF_HOST: host})
+        # An IPv6-only announcement must not replace a configured IPv4
+        # address. Follow DHCP changes within the existing address family.
+        updates = {CONF_HOST: host}
+        if ":" in host and any(
+            entry.unique_id == self.unique_id
+            and ":" not in entry.data.get(CONF_HOST, "")
+            for entry in self._async_current_entries()
+        ):
+            updates = {}
+        self._abort_if_unique_id_configured(updates=updates)
 
         self._discovered_host = host
         self._discovered_name = str(

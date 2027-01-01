@@ -14,8 +14,7 @@ from .coordinator import FosiCoordinator
 from .entity import FosiEntity, FosiSourceEntity
 
 
-# All I/O goes through the coordinator, so HA need not serialise
-# entity updates.
+# Commands share a per-device lock across all platforms.
 PARALLEL_UPDATES = 0
 
 
@@ -90,8 +89,12 @@ class FosiOutputModeSelect(FosiEntity, SelectEntity):
         path = OUTPUT_MODE_ACTIONS.get(option)
         if path is None:
             raise HomeAssistantError(f"Unknown output mode {option!r}")
-        try:
-            await self.coordinator.client.activate(path)
-        except NsdkError as exc:
-            raise HomeAssistantError(f"Could not set output mode: {exc}") from exc
-        self.coordinator.apply_optimistic(output_mode=option == OUTPUT_MODE_OPTICAL)
+        async with self.coordinator.command_lock:
+            revision = self.coordinator.push_id("output_mode")
+            try:
+                await self.coordinator.client.activate(path)
+            except NsdkError as exc:
+                raise HomeAssistantError(f"Could not set output mode: {exc}") from exc
+            self.coordinator.predict(
+                "output_mode", option == OUTPUT_MODE_OPTICAL, revision
+            )

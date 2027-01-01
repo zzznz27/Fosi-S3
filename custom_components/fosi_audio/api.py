@@ -23,13 +23,12 @@ from typing import Any
 from urllib.parse import quote
 
 import aiohttp
+from yarl import URL
 
 _LOGGER = logging.getLogger(__name__)
 
-# Identity nodes, in preference order per field. Only settings:/deviceName and
-# settings:/system/productName are confirmed on hardware; the rest are
-# best-effort and every one of them is allowed to be absent. Node names differ
-# between StreamSDK builds, so nothing here may be treated as required.
+# Identity nodes in preference order. Node names vary between firmware
+# versions, so every individual field is optional.
 IDENTITY_PATHS: dict[str, tuple[str, ...]] = {
     "model": ("settings:/system/productName", "settings:/system/modelName"),
     "manufacturer": ("settings:/system/manufacturer",),
@@ -62,11 +61,7 @@ class NsdkPathError(NsdkError):
 
 
 class NsdkUnsupportedError(NsdkError):
-    """Answered HTTP, but exposes no node we recognise.
-
-    Distinct from NsdkError because this one is permanent - retrying will not
-    turn a non-StreamSDK box into a StreamSDK box.
-    """
+    """The server currently exposes none of the known identity paths."""
 
 
 def encode(value: Any) -> dict[str, Any]:
@@ -87,7 +82,7 @@ def decode(value: Any) -> Any:
     if not isinstance(value, dict):
         return value
     kind = value.get("type")
-    if kind and kind in value:
+    if isinstance(kind, str) and kind in value:
         return value[kind]
     return value
 
@@ -101,6 +96,10 @@ class NsdkClient:
         session: aiohttp.ClientSession,
         timeout: float = 6.0,
     ) -> None:
+        # Zeroconf provides bare IPv6 addresses. Brackets are required in
+        # both the API URL and the device's configuration URL.
+        if host.count(":") > 1 and not host.startswith("["):
+            host = f"[{host}]"
         self._host = host
         self._base = f"http://{host}/api"
         self._session = session
@@ -120,8 +119,9 @@ class NsdkClient:
         """
         message = body[:200]
         try:
-            error = json.loads(body).get("error", {})
-            message = f"{error.get('name')}: {error.get('message')}"
+            error = json.loads(body).get("error")
+            if isinstance(error, dict):
+                message = f"{error.get('name')}: {error.get('message')}"
         except (ValueError, AttributeError):
             pass  # body was not the JSON envelope; keep the raw excerpt
         if "invalidPath" in message or "does not exist" in message:
@@ -137,25 +137,40 @@ class NsdkClient:
         timeout = aiohttp.ClientTimeout(total=timeout or self._timeout)
         try:
             if payload is None:
-                resp = await self._session.get(url, timeout=timeout)
+                # The query has already been encoded by _url. Passing a str
+                # lets yarl rewrite %3A and %2F before the request is sent.
+                resp = await self._session.get(
+                    URL(url, encoded=True), timeout=timeout, allow_redirects=False
+                )
             else:
-                resp = await self._session.post(url, json=payload, timeout=timeout)
+                # A 307/308 redirect would replay a possibly non-idempotent action.
+                resp = await self._session.post(
+                    url, json=payload, timeout=timeout, allow_redirects=False
+                )
 
             async with resp:
                 body = await resp.text()
 
-                if resp.status >= 400:
+                if resp.status >= 300:
                     raise self._error_for(resp.status, body)
 
                 if not body.strip():
                     return None
                 try:
-                    return json.loads(body)
+                    reply = json.loads(body)
                 except ValueError as exc:
-                    raise NsdkError(f"non-JSON reply: {body[:200]}") from exc
+                    raise NsdkError("Non-JSON response from device") from exc
+                if isinstance(reply, dict) and isinstance(reply.get("error"), dict):
+                    raise self._error_for(resp.status, body)
+                return reply
 
+        except UnicodeError as exc:
+            raise NsdkError("Invalid text in device response") from exc
+        except ValueError as exc:
+            raise NsdkError("Invalid device URL or response") from exc
         except (aiohttp.ClientError, TimeoutError) as exc:
-            raise NsdkConnectionError(f"{self._host} unreachable: {exc}") from exc
+            detail = str(exc) or type(exc).__name__
+            raise NsdkConnectionError(f"{self._host} unreachable: {detail}") from exc
 
     def _url(self, endpoint: str, params: dict[str, str]) -> str:
         params = dict(params)
@@ -163,8 +178,6 @@ class NsdkClient:
         params["_nocache"] = str(int(time.time() * 1000))
         # encodeURIComponent semantics, as nsdk-api.js uses: node paths carry
         # ':' and '/' and the device's parser expects them percent-encoded.
-        # yarl preserves existing valid %XX sequences, so this is not
-        # double-encoded when aiohttp parses the URL.
         query = "&".join(f"{k}={quote(str(v), safe='')}" for k, v in params.items())
         return f"{self._base}{endpoint}?{query}"
 
@@ -207,13 +220,16 @@ class NsdkClient:
     async def poll_queue(self, queue_id: str, timeout_ms: int = 30000) -> Any:
         """Long-poll a queue. Returns a list of events, or None on expiry.
 
-        The device holds the connection open for up to timeout_ms, so the
-        HTTP timeout has to exceed it or every idle poll looks like a
-        failure. Deliberately does not use self._timeout.
+        The Python client accepts milliseconds. On the S3, pollQueue uses
+        whole seconds on the wire. Round up and allow a transport margin
+        so an idle device can return an empty list before the HTTP deadline.
         """
+        seconds = max(1, (timeout_ms + 999) // 1000)
         return await self._request(
-            self._url("/event/pollQueue", {"queueId": queue_id, "timeout": timeout_ms}),
-            timeout=timeout_ms / 1000 + POLL_TIMEOUT_MARGIN,
+            self._url(
+                "/event/pollQueue", {"queueId": queue_id, "timeout": str(seconds)}
+            ),
+            timeout=seconds + POLL_TIMEOUT_MARGIN,
         )
 
     async def get_rows(
@@ -235,8 +251,14 @@ class NsdkClient:
     async def read(self, path: str) -> Any:
         """Read the `value` role of a node."""
         data = await self.get_data(path, "value")
-        if isinstance(data, list) and data:
-            return decode(data[0])
+        if data is None or data == []:
+            raise NsdkError(f"Empty getData reply for {path}")
+        if isinstance(data, list):
+            data = data[0]
+        if isinstance(data, dict) and "type" in data:
+            kind = data["type"]
+            if not isinstance(kind, str) or kind not in data:
+                raise NsdkError(f"Malformed value for {path}")
         return decode(data)
 
     async def write(self, path: str, value: Any) -> Any:
@@ -253,45 +275,50 @@ class NsdkClient:
         payload = encode(value) if value is not None else {}
         return await self.set_data(path, payload, "activate")
 
-    async def _read_first(self, paths: tuple[str, ...]) -> tuple[Any, bool]:
-        """Read the first of `paths` that exists.
-
-        Returns (value, existed). `existed` distinguishes "the node is there
-        and happens to be empty" from "no such node", which matters because
-        the second is what tells us this is not a StreamSDK device.
-        """
-        for path in paths:
-            try:
-                return await self.read(path), True
-            except NsdkPathError:
-                continue
-        return None, False
-
     async def async_verify(self) -> dict[str, Any]:
-        """Collect device identity, and confirm this really is StreamSDK.
-
-        getData raises invalidPath for a node that does not exist and returns
-        quietly for one that does, which makes it an existence oracle. So the
-        test is not "did we get a model name" - firmware builds disagree about
-        node names - but "did *any* known node resolve at all".
-        """
-        info: dict[str, Any] = {}
-        found = False
+        """Require usable identity data while tolerating missing metadata."""
+        info: dict[str, Any] = dict.fromkeys(IDENTITY_PATHS)
+        failure: NsdkError | None = None
         try:
             async with asyncio.timeout(VERIFY_TIMEOUT):
                 for key, paths in IDENTITY_PATHS.items():
-                    value, exists = await self._read_first(paths)
-                    info[key] = value
-                    found = found or exists
+                    for path in paths:
+                        try:
+                            value = await self.read(path)
+                        except NsdkPathError:
+                            continue
+                        except NsdkConnectionError:
+                            # Bound the work when the entire device is offline.
+                            raise
+                        except NsdkError as exc:
+                            # A temporary MAC error must never change a device
+                            # from a MAC-based unique ID to a host-based one.
+                            if key == "mac":
+                                raise
+                            failure = exc
+                            continue
+                        if isinstance(value, str) and value.strip():
+                            info[key] = value.strip()
+                        elif key in ("serial", "sw_version") and type(value) is int:
+                            info[key] = str(value)
+                        elif value is None or value == "":
+                            continue
+                        elif key == "mac":
+                            raise NsdkError("Malformed device MAC response")
+                        else:
+                            continue
+                        break
         except TimeoutError as exc:
             raise NsdkConnectionError(
                 f"{self._host} did not finish the identity probe in "
                 f"{VERIFY_TIMEOUT:.0f}s"
             ) from exc
 
-        if not found:
+        if not any(info.values()):
+            if failure is not None:
+                raise failure
             raise NsdkUnsupportedError(
                 "responded, but exposes no known StreamSDK node"
             )
-        _LOGGER.debug("Identified %s as %r", self._host, info)
+        _LOGGER.debug("Identified %s as %s", self._host, info.get("model"))
         return info

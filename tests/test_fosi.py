@@ -99,6 +99,12 @@ class FakeClient(api.NsdkClient):
 
     def __init__(self) -> None:
         self.sent = []
+        self.volume = None
+
+    async def read(self, path):
+        if path != const.VOLUME_PATH:
+            raise AssertionError(path)
+        return self.volume
 
     async def set_data(self, path, value, role="value"):
         self.sent.append((path, value, role))
@@ -113,6 +119,8 @@ class FakeCoordinator:
     """
 
     _merge = FosiCoordinator._merge
+    push_id = FosiCoordinator.push_id
+    predict = FosiCoordinator.predict
     apply_update = FosiCoordinator.apply_update
     apply_optimistic = FosiCoordinator.apply_optimistic
     volume_to_level = FosiCoordinator.volume_to_level
@@ -124,6 +132,9 @@ class FakeCoordinator:
         self.data = {"source": source, "mute": False}
         self.refreshes = 0
         self.client = FakeClient()
+        self._push_ids = {}
+        self._dead_paths = set()
+        self.command_lock = asyncio.Lock()
         self.volume_map = []
         self.last_updated = None
         self.last_update_success = True
@@ -191,6 +202,7 @@ class FakePlayer(FosiMediaPlayer):
         self._entry = FakeEntry(options)
         self.coordinator = FakeCoordinator()
         self.coordinator.data = {"source": 0, "mute": False, **data}
+        self.coordinator.client.volume = data.get("volume")
 
     @property
     def sent(self):
@@ -666,16 +678,10 @@ class PollClient:
 
 def poll_coordinator(client, data=None):
     """A real FosiCoordinator with only the poll's dependencies filled in."""
-    co = FosiCoordinator.__new__(FosiCoordinator)
-    co.client = client
+    client.host = "test"
+    co = FosiCoordinator(None, stubs.ConfigEntry(), client, 60)
     co.data = dict(data or {})
-    co.volume_map = []
-    co.last_updated = None
-    co.last_update_success = True
     co._volume_map_settled = True
-    co._dead_paths = set()
-    co._poll_in_flight = False
-    co._pushed_during_poll = set()
     co.async_update_listeners = lambda: None
     return co
 

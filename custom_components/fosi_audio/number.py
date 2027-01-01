@@ -107,15 +107,14 @@ class FosiEqBand(FosiEntity, NumberEntity):
         # grid anyway; doing it here means the optimistic value cannot differ
         # from what the device will hold.
         target = settle(value)
-        try:
-            await self.coordinator.client.write(self.entity_description.path, target)
-        except NsdkError as exc:
-            raise HomeAssistantError(
-                f"Could not set {self.entity_description.key}: {exc}"
-            ) from exc
-        # Never re-read after a write - the device reflects one ~0.5s late,
-        # which is the trap that broke volume.
-        self.coordinator.apply_optimistic(**{self.entity_description.key: target})
+        desc = self.entity_description
+        async with self.coordinator.command_lock:
+            revision = self.coordinator.push_id(desc.key)
+            try:
+                await self.coordinator.client.write(desc.path, target)
+            except NsdkError as exc:
+                raise HomeAssistantError(f"Could not set {desc.key}: {exc}") from exc
+            self.coordinator.predict(desc.key, target, revision)
 
 
 def settle(value: float) -> float:
@@ -126,5 +125,7 @@ def settle(value: float) -> float:
     -2.25 as -2.0. Python's round() is banker's rounding and disagrees on both,
     so floor(x + 0.5) is used instead.
     """
+    if not math.isfinite(value):
+        raise HomeAssistantError("Invalid equalizer gain")
     clamped = max(EQ_MIN, min(EQ_MAX, float(value)))
     return math.floor(clamped / EQ_STEP + 0.5) * EQ_STEP

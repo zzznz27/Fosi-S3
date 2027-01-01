@@ -56,9 +56,12 @@ class FosiEqualizerSwitch(FosiEntity, SwitchEntity):
         await self._async_write(False)
 
     async def _async_write(self, state: bool) -> None:
-        try:
-            await self.coordinator.client.write(EQ_ENABLED_PATH, state)
-        except NsdkError as exc:
-            raise HomeAssistantError(f"Could not switch the equaliser: {exc}") from exc
-        # The device reflects a write ~0.5s late, so never re-read here.
-        self.coordinator.apply_optimistic(**{EQ_ENABLED_KEY: state})
+        async with self.coordinator.command_lock:
+            revision = self.coordinator.push_id(EQ_ENABLED_KEY)
+            try:
+                await self.coordinator.client.write(EQ_ENABLED_PATH, state)
+            except NsdkError as exc:
+                raise HomeAssistantError(
+                    f"Could not switch the equaliser: {exc}"
+                ) from exc
+            self.coordinator.predict(EQ_ENABLED_KEY, state, revision)
