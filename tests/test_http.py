@@ -106,6 +106,55 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         await self.co._async_update_data()
         self.assertEqual(len(self.requests), 4)
 
+    async def test_airplay_unknown_time_then_zero_over_http(self):
+        player = FosiMediaPlayer(self.co, self.entry)
+        self.co.apply_update(play_time=100570)
+        self.responses[const.PLAY_TIME_PATH] = [{"type": "i64_", "i64_": -1}]
+        self.co.data = await self.co._async_update_data()
+        self.assertIsNone(player.media_position)
+        self.assertIsNone(player.media_position_updated_at)
+        self.assertFalse(self.co.last_poll_errors)
+        self.assertEqual(self.co.last_poll_reads, 1)
+        self.responses[const.PLAY_TIME_PATH] = [{"type": "i64_", "i64_": 0}]
+        self.co.data = await self.co._async_update_data()
+        self.assertEqual(player.media_position, 0.0)
+        self.assertIsNotNone(player.media_position_updated_at)
+        self.assertFalse(self.commands)
+
+    async def test_optional_identity_error_does_not_block_a_verified_s3(self):
+        self.responses = {
+            "settings:/system/productName": [api.encode("Fosi S3")],
+            "settings:/system/serialNumber": web.Response(status=503),
+            "settings:/system/versionNumber": [api.encode("1.0")],
+            "settings:/system/primaryMacAddress": [api.encode("aa:bb:cc:dd:ee:ff")],
+        }
+        identity = await self.client.async_verify()
+        self.assertEqual(identity["model"], "Fosi S3")
+        self.assertIsNone(identity["serial"])
+        self.assertEqual(identity["sw_version"], "1.0")
+        self.assertEqual(identity["mac"], "aa:bb:cc:dd:ee:ff")
+
+    async def test_unknown_identity_with_transient_error_is_retryable(self):
+        self.responses["settings:/deviceName"] = web.Response(status=503)
+        with self.assertRaises(api.NsdkError) as result:
+            await self.client.async_verify()
+        self.assertNotIsInstance(result.exception, api.NsdkUnsupportedError)
+
+    async def test_transient_mac_failure_must_not_create_host_only_identity(self):
+        self.responses["settings:/system/productName"] = [api.encode("Fosi S3")]
+        self.responses["settings:/system/primaryMacAddress"] = web.Response(status=503)
+        with self.assertRaises(api.NsdkError):
+            await self.client.async_verify()
+
+    async def test_null_identity_does_not_verify_device(self):
+        self.responses["settings:/system/productName"] = [None]
+        with self.assertRaises(api.NsdkError):
+            await self.client.async_verify()
+
+    async def test_empty_identity_tree_is_rejected(self):
+        with self.assertRaises(api.NsdkUnsupportedError):
+            await self.client.async_verify()
+
     async def test_dual_stack_url_authority(self):
         from yarl import URL
 
@@ -216,7 +265,24 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(listener.failures, 1)
         self.assertEqual([q["queueId"] for q in self.queues], ["", "id/1", "", "id/3"])
         self.assertEqual(self.queues[2]["subscribe"], self.queues[3]["unsubscribe"])
-        self.assertIn("queueId=id%2F1&timeout=30000", self.requests[0])
+        self.assertIn("queueId=id%2F1&timeout=30&", self.requests[0])
+
+    async def test_idle_queue_uses_seconds_with_http_margin(self):
+        from unittest.mock import AsyncMock
+        from urllib.parse import parse_qs, urlsplit
+
+        with patch.object(
+            self.client, "_request", new=AsyncMock(return_value=[])
+        ) as send:
+            for ms, seconds in [(1, 1), (1500, 2), (5000, 5), (30000, 30)]:
+                self.assertEqual(await self.client.poll_queue("q/1", ms), [])
+                url = send.await_args.args[0]
+                params = parse_qs(urlsplit(url).query)
+                self.assertEqual(params["timeout"], [str(seconds)])
+                self.assertEqual(params["queueId"], ["q/1"])
+                self.assertEqual(
+                    send.await_args.kwargs["timeout"], seconds + api.POLL_TIMEOUT_MARGIN
+                )
 
     async def test_redirect_does_not_replay_toggle(self):
         self.write_reply = web.Response(

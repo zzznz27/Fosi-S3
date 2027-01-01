@@ -109,11 +109,12 @@ class FosiEqBand(FosiEntity, NumberEntity):
         target = settle(value)
         desc = self.entity_description
         async with self.coordinator.command_lock:
+            revision = self.coordinator.push_id(desc.key)
             try:
                 await self.coordinator.client.write(desc.path, target)
             except NsdkError as exc:
                 raise HomeAssistantError(f"Could not set {desc.key}: {exc}") from exc
-            self.coordinator.apply_optimistic(**{desc.key: target})
+            self.coordinator.predict(desc.key, target, revision)
 
 
 def settle(value: float) -> float:

@@ -75,9 +75,20 @@ async def async_get_config_entry_diagnostics(
             "failure_types": coordinator.last_poll_errors,
             "truncated": coordinator.last_poll_truncated,
         },
+        "polls_since_setup": {
+            "total": coordinator.poll_count,
+            "with_errors": coordinator.polls_with_errors,
+            "failed_updates": coordinator.failed_updates,
+            "last_issue": (
+                coordinator.last_poll_issue.isoformat()
+                if coordinator.last_poll_issue else None
+            ),
+        },
         "events": {
             "subscribed": entry.runtime_data.listener.subscribed,
             "failures_since_setup": entry.runtime_data.listener.failures,
+            "last_failure_type": entry.runtime_data.listener.last_failure_type,
+            "last_failure_time": entry.runtime_data.listener.last_failure_time,
         },
         "last_update_success": coordinator.last_update_success,
     }

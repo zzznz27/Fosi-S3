@@ -25,6 +25,7 @@ from .const import (
     PROTOCOL_NAMES,
 )
 from .coordinator import FosiCoordinator
+from .values import player_metadata
 
 
 def match_source(sources: dict, state: Any) -> str | None:
@@ -43,16 +44,6 @@ def match_source(sources: dict, state: Any) -> str | None:
         if expected is not None and expected == state:
             return name
     return None
-
-
-def player_metadata(player: Any) -> dict[str, Any]:
-    """The metaData block, or {} if anything on the way down is missing."""
-    node: Any = player
-    for key in ("trackRoles", "mediaData", "metaData"):
-        if not isinstance(node, dict):
-            return {}
-        node = node.get(key)
-    return node if isinstance(node, dict) else {}
 
 
 def _text(meta: dict[str, Any], key: str) -> str | None:
@@ -114,6 +105,7 @@ async def async_apply_source(
         raise HomeAssistantError(f"{label} cannot be selected, only reported")
 
     role = spec.get("role", "value")
+    revision = coordinator.push_id("source")
     try:
         if role == "activate":
             await coordinator.client.activate(path, spec.get("value"))
@@ -132,7 +124,7 @@ async def async_apply_source(
     if expected is None and role == "value":
         expected = spec.get("value")
     if expected is not None:
-        coordinator.apply_optimistic(source=expected)
+        coordinator.predict("source", expected, revision)
     else:
         # Nothing to predict - fall back to asking the device.
         await coordinator.async_request_refresh()

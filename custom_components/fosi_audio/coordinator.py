@@ -25,7 +25,7 @@ from .const import (
     POLL_PATHS,
     VOLUME_MAP_PATH,
 )
-from .values import valid_value, volume_curve
+from .values import UNKNOWN_PLAY_TIME, stream_changed, valid_value, volume_curve
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -61,10 +61,14 @@ class FosiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self.client = client
         self.command_lock = asyncio.Lock()
-        self.volume_push_id = 0
+        self._push_ids: dict[str, int] = {}
         self.last_poll_errors: dict[str, str] = {}
         self.last_poll_reads = 0
         self.last_poll_truncated = False
+        self.poll_count = 0
+        self.polls_with_errors = 0
+        self.failed_updates = 0
+        self.last_poll_issue: datetime | None = None
         # Device identity as returned by async_verify. Deliberately not called
         # device_info - that name belongs to the entity-side DeviceInfo built
         # from this in entity.py, and confusing the two is easy.
@@ -122,21 +126,37 @@ class FosiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._volume_map_settled = True
 
     def _merge(
-        self, values: dict[str, Any], position_time: datetime | None = None
+        self, values: dict[str, Any], position_time: datetime | None = None,
+        *, keep_pushed_time: bool = False,
     ) -> dict[str, Any]:
         data = dict(self.data or {})
+        if (
+            not keep_pushed_time
+            and "play_time" not in values
+            and stream_changed(data.get("player"), values.get("player"))
+        ):
+            # Include the invalidation in the poll race guard below. A late
+            # result for the previous stream must not restore its position.
+            values = {**values, "play_time": UNKNOWN_PLAY_TIME}
         data.update(values)
         if "play_time" in values:
-            # media_position_updated_at must move with the position, or Home
-            # Assistant extrapolates from a stale stamp and runs the progress
-            # bar past the end of the track.
-            self.last_updated = position_time or dt_util.utcnow()
+            # Clear the pair together so HA cannot extrapolate from an old
+            # timestamp. Zero is a real position at the start of a track.
+            if values["play_time"] == UNKNOWN_PLAY_TIME:
+                data["play_time"] = None
+                self.last_updated = None
+            else:
+                self.last_updated = position_time or dt_util.utcnow()
         if self._poll_in_flight:
             # A poll is part-way through reading these same nodes. Whatever it
             # already read is older than what just arrived, so record the keys
             # and let it leave them alone rather than reverting them.
             self._pushed_during_poll.update(values)
         return data
+
+    def push_id(self, key: str) -> int:
+        """Revision of one field, independent of frequent play-time updates."""
+        return self._push_ids.get(key, 0)
 
     def apply_update(self, **values: Any) -> None:
         """Publish values pushed by the device.
@@ -154,8 +174,10 @@ class FosiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Keeping the timer running means the poll stays a real safety net,
         which is the whole reason it is still here.
         """
-        if "volume" in values:
-            self.volume_push_id += 1
+        for key in values:
+            self._push_ids[key] = self.push_id(key) + 1
+            if key in POLL_PATHS:
+                self._dead_paths.discard(POLL_PATHS[key])
         self.data = self._merge(values)
         # A push is proof the device is reachable, so it has to clear the
         # unavailable flag as well. CoordinatorEntity.available is exactly
@@ -164,6 +186,11 @@ class FosiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # them - until a whole scan interval later a poll happens to succeed.
         self.last_update_success = True
         self.async_update_listeners()
+
+    def predict(self, key: str, value: Any, revision: int) -> None:
+        """Only predict a command result if the device hasn't answered first."""
+        if self.push_id(key) == revision:
+            self.apply_optimistic(**{key: value})
 
     def apply_optimistic(self, **values: Any) -> None:
         """Show an expected value immediately, before the device confirms it.
@@ -188,18 +215,18 @@ class FosiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._pushed_during_poll.clear()
         self._poll_in_flight = True
         try:
-            if (
+            probe_missing = (
                 len(self._dead_paths) == len(POLL_PATHS)
                 or time.monotonic() >= self._retry_paths_at
-            ):
-                self._dead_paths.clear()
+            )
+            if probe_missing:
                 self._retry_paths_at = time.monotonic() + PATH_RETRY_INTERVAL
                 if not self.volume_map:
                     self._volume_map_settled = False
             async with asyncio.timeout(POLL_BUDGET):
                 # Sequential reads keep the embedded HTTP server responsive.
                 for key, path in POLL_PATHS.items():
-                    if path in self._dead_paths:
+                    if path in self._dead_paths and not probe_missing:
                         continue
                     started = asyncio.get_running_loop().time()
                     try:
@@ -208,6 +235,8 @@ class FosiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             failures[key] = "invalid_value"
                             continue
                     except NsdkPathError:
+                        if key in self._pushed_during_poll:
+                            continue
                         _LOGGER.debug("Node %s absent on this firmware", path)
                         self._dead_paths.add(path)
                     except NsdkError as exc:
@@ -225,6 +254,7 @@ class FosiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             if not polled and elapsed < RECONNECT_DELAY:
                                 await asyncio.sleep(RECONNECT_DELAY - elapsed)
                     else:
+                        self._dead_paths.discard(path)
                         polled[key] = value
                         if key == "play_time":
                             position_time = dt_util.utcnow()
@@ -241,7 +271,15 @@ class FosiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.last_poll_errors = failures
         self.last_poll_reads = len(polled)
         self.last_poll_truncated = truncated
+        self.poll_count += 1
+        if failures or truncated or not polled:
+            self.polls_with_errors += 1
+            self.last_poll_issue = dt_util.utcnow()
         if not polled and not self._pushed_during_poll:
+            self.failed_updates += 1
+            # Retry missing nodes immediately on the next recovery poll,
+            # even if a push restores availability before that poll starts.
+            self._retry_paths_at = 0.0
             error = UpdateFailedUnreachable if connection_failures else UpdateFailed
             reason = ", ".join(sorted(set(failures.values()))) or "no readable paths"
             raise error(
@@ -253,7 +291,10 @@ class FosiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for key in self._pushed_during_poll:
             polled.pop(key, None)
 
-        return self._merge(polled, position_time)
+        return self._merge(
+            polled, position_time,
+            keep_pushed_time="play_time" in self._pushed_during_poll,
+        )
 
     # ------------------------------------------------------------ mapping
 

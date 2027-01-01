@@ -23,9 +23,11 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any
 
+from homeassistant.util import dt as dt_util
+
 from .api import NsdkClient, NsdkError, decode
 from .const import DEFAULT_VOLUME_STEPS, POLL_PATHS
-from .values import valid_value
+from .values import UNKNOWN_PLAY_TIME, stream_changed, valid_value
 
 if TYPE_CHECKING:
     from .coordinator import FosiCoordinator
@@ -71,6 +73,8 @@ class FosiEventListener:
         self._task: asyncio.Task | None = None
         self.subscribed = False
         self.failures = 0
+        self.last_failure_type: str | None = None
+        self.last_failure_time: str | None = None
         # Reverse of POLL_PATHS, so an event path maps back to a data key.
         self._paths = {path: key for key, path in POLL_PATHS.items()}
 
@@ -138,6 +142,10 @@ class FosiEventListener:
                     if self.failures and not self._coordinator.last_update_success:
                         await self._coordinator.async_request_refresh()
                     while not self.expired(created, time.monotonic()):
+                        # The initial subscription omitted these paths. Once
+                        # any return, renew without waiting for scheduled expiry.
+                        if dead_paths - self._coordinator.dead_paths:
+                            break
                         started = time.monotonic()
                         events = await self._client.poll_queue(
                             queue_id, POLL_TIMEOUT_MS
@@ -156,25 +164,33 @@ class FosiEventListener:
                     await self._release(queue_id, subscriptions)
                 continue  # Scheduled queue rotation needs no backoff.
             except NsdkError as exc:
+                self.last_failure_type = type(exc.__cause__ or exc).__name__
                 _LOGGER.debug(
                     "%s: event stream failed (%s); retrying in %.0fs",
                     self._client.host,
                     exc,
                     backoff,
                 )
-            except Exception:  # noqa: BLE001 - a background task must not die
+            except Exception as exc:  # noqa: BLE001
+                self.last_failure_type = type(exc).__name__
                 _LOGGER.exception(
                     "%s: unexpected error in event stream; retrying in %.0fs",
                     self._client.host,
                     backoff,
                 )
             self.failures += 1
+            self.last_failure_time = dt_util.utcnow().isoformat()
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, BACKOFF_MAX)
 
     def _apply(self, events: Any) -> bool:
         """Publish a batch and indicate whether it contained usable state."""
-        updates = self.parse(events, self._paths, self._coordinator.volume_steps)
+        updates = self.parse(
+            events,
+            self._paths,
+            self._coordinator.volume_steps,
+            previous_player=(self._coordinator.data or {}).get("player"),
+        )
         if updates:
             _LOGGER.debug("%s: pushed %s", self._client.host, list(updates))
             self._coordinator.apply_update(**updates)
@@ -182,7 +198,11 @@ class FosiEventListener:
 
     @staticmethod
     def parse(
-        events: Any, paths: dict[str, str], volume_steps: int = DEFAULT_VOLUME_STEPS
+        events: Any,
+        paths: dict[str, str],
+        volume_steps: int = DEFAULT_VOLUME_STEPS,
+        *,
+        previous_player: Any = None,
     ) -> dict[str, Any]:
         """Extract {data key: value} from a pollQueue reply.
 
@@ -203,5 +223,11 @@ class FosiEventListener:
                 continue
             value = decode(event["itemValue"])
             if valid_value(key, value, volume_steps):
+                # Process stream boundaries in queue order. A position before
+                # the change belongs to the old stream. A later one wins.
+                if key == "player" and stream_changed(
+                    updates.get("player", previous_player), value
+                ):
+                    updates["play_time"] = UNKNOWN_PLAY_TIME
                 updates[key] = value
         return updates

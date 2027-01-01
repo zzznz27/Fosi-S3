@@ -119,6 +119,8 @@ class FakeCoordinator:
     """
 
     _merge = FosiCoordinator._merge
+    push_id = FosiCoordinator.push_id
+    predict = FosiCoordinator.predict
     apply_update = FosiCoordinator.apply_update
     apply_optimistic = FosiCoordinator.apply_optimistic
     volume_to_level = FosiCoordinator.volume_to_level
@@ -130,7 +132,8 @@ class FakeCoordinator:
         self.data = {"source": source, "mute": False}
         self.refreshes = 0
         self.client = FakeClient()
-        self.volume_push_id = 0
+        self._push_ids = {}
+        self._dead_paths = set()
         self.command_lock = asyncio.Lock()
         self.volume_map = []
         self.last_updated = None

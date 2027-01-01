@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_SCAN_INTERVAL, Platform
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
@@ -55,9 +55,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: FosiConfigEntry) -> bool
     try:
         await coordinator.async_load_static()
     except NsdkUnsupportedError as exc:
-        # Not a StreamSDK device. Retrying will never fix that.
-        raise ConfigEntryError(
-            f"{client.host} is not a StreamSDK device: {exc}"
+        # A previously verified unit can expose an empty tree during boot.
+        # Discovery still rejects unknown servers before creating an entry.
+        raise ConfigEntryNotReady(
+            f"No StreamSDK identity at {client.host} yet. Check the device address"
         ) from exc
     except NsdkError as exc:
         # Very likely just asleep on wifi - HA will retry.

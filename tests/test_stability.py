@@ -54,6 +54,163 @@ class StabilityTests(unittest.IsolatedAsyncioTestCase):
 
         self.client.read.side_effect = read
 
+    async def test_existing_entry_retries_during_empty_startup_tree(self):
+        with (
+            patch.object(
+                FosiCoordinator, "async_load_static",
+                side_effect=api.NsdkUnsupportedError("no identity paths yet"),
+            ),
+            patch.object(events.FosiEventListener, "start") as start,
+        ):
+            with self.assertRaises(stubs.ConfigEntryNotReady):
+                await integration.async_setup_entry(self.hass, self.entry)
+        start.assert_not_called()
+        self.hass.config_entries.async_forward_entry_setups.assert_not_awaited()
+
+    async def test_new_device_still_rejects_an_unrecognised_server(self):
+        from fosi_audio.config_flow import FosiConfigFlow
+
+        flow = FosiConfigFlow()
+        flow.hass = self.hass
+        with patch.object(api.NsdkClient, "async_verify",
+                          side_effect=api.NsdkUnsupportedError("no paths")):
+            self.assertEqual(await flow._async_probe("test"), (None, "not_streamsdk"))
+
+    async def test_missing_paths_rechecked_on_first_poll_after_outage(self):
+        self.script(source=1)
+        self.co.data = await self.co._async_update_data()
+        self.assertIn(const.VOLUME_PATH, self.co.dead_paths)
+        self.client.read.side_effect = api.NsdkConnectionError("offline")
+        with patch("fosi_audio.coordinator.RECONNECT_DELAY", 0):
+            with self.assertRaises(stubs.UpdateFailed):
+                await self.co._async_update_data()
+        self.co.last_update_success = False
+        self.script(source=2, volume=26)
+        data = await self.co._async_update_data()
+        self.assertEqual(data["volume"], 26)
+        self.assertNotIn(const.VOLUME_PATH, self.co.dead_paths)
+
+    async def test_queue_resubscribes_to_recovered_path_without_waiting_15_min(self):
+        self.co._dead_paths.add(const.VOLUME_PATH)
+        subscriptions = []
+
+        async def modify(queue, subscribe, unsubscribe=None):
+            if subscribe:
+                subscriptions.append({s["path"] for s in subscribe})
+            return queue or f"queue{len(subscriptions)}"
+
+        async def poll(queue, timeout):
+            if self.client.poll_queue.await_count == 1:
+                self.co._dead_paths.clear()
+                return [{"path": const.MUTE_PATH, "itemValue": True}]
+            raise asyncio.CancelledError
+
+        self.client.modify_queue.side_effect = modify
+        self.client.poll_queue.side_effect = poll
+        with self.assertRaises(asyncio.CancelledError):
+            await self.listener._run()
+        self.assertTrue(self.co.data["mute"])
+        self.assertEqual(len(subscriptions), 2)
+        self.assertEqual(subscriptions[1] - subscriptions[0], {const.VOLUME_PATH})
+        self.assertEqual(self.listener.failures, 0)
+
+    async def test_event_wins_over_inflight_source_selection(self):
+        async def select(*args):
+            self.co.apply_update(source=4)
+
+        self.client.activate.side_effect = select
+        await self.player.async_select_source("Line In")
+        self.assertEqual(self.co.data["source"], 4)
+
+    async def test_event_wins_over_inflight_eq_and_mute_commands(self):
+        from fosi_audio.number import EQ_CONTROLS, FosiEqBand
+        from fosi_audio.switch import FosiEqualizerSwitch
+
+        band = FosiEqBand(self.co, self.entry, EQ_CONTROLS[0])
+        switch = FosiEqualizerSwitch(self.co, self.entry)
+
+        async def feedback(*args):
+            self.co.apply_update(mute=False, eq_enabled=False, eq_0=-2.5)
+
+        self.client.write.side_effect = feedback
+        await self.player.async_mute_volume(True)
+        self.assertIs(self.co.data["mute"], False)
+        await switch.async_turn_on()
+        self.assertIs(switch.is_on, False)
+        await band.async_set_native_value(4.0)
+        self.assertEqual(band.native_value, -2.5)
+
+    async def test_event_wins_over_output_selection(self):
+        from fosi_audio.select import FosiOutputModeSelect
+
+        output = FosiOutputModeSelect(self.co, self.entry)
+
+        async def feedback(*args):
+            self.co.apply_update(output_mode=False)
+
+        self.client.activate.side_effect = feedback
+        await output.async_select_option(const.OUTPUT_MODE_OPTICAL)
+        self.assertEqual(output.current_option, const.OUTPUT_MODE_RCA)
+
+    async def test_late_pause_response_does_not_resurrect_ended_session(self):
+        self.co.data["player"] = {"state": "playing", "controls": {"pause": True}}
+
+        async def stop(*args):
+            self.co.apply_update(player={"state": "stopped"})
+
+        self.client.activate.side_effect = stop
+        await self.player.async_media_pause()
+        self.assertEqual(self.player.state, "idle")
+
+    async def test_unrelated_push_does_not_block_prediction(self):
+        async def update(*args):
+            self.co.apply_update(play_time=5000)
+
+        self.client.write.side_effect = update
+        await self.player.async_mute_volume(True)
+        self.assertTrue(self.co.data["mute"])
+        self.assertEqual(self.co.data["play_time"], 5000)
+
+    async def test_push_during_invalid_path_keeps_node_live(self):
+        async def read(path):
+            if path == const.VOLUME_PATH:
+                self.co.apply_update(volume=32)
+            raise api.NsdkPathError("startup")
+
+        self.client.read.side_effect = read
+        self.assertEqual((await self.co._async_update_data())["volume"], 32)
+        self.assertNotIn(const.VOLUME_PATH, self.co.dead_paths)
+        self.assertEqual(self.co.failed_updates, 0)
+        self.assertEqual(self.co.polls_with_errors, 1)
+
+    async def test_diagnostics_retain_transient_failures_without_payloads(self):
+        from fosi_audio.diagnostics import async_get_config_entry_diagnostics
+
+        self.entry.version = 1
+        self.script(volume=api.NsdkError("private"), source=0)
+        self.co.data = await self.co._async_update_data()
+        self.client.read.side_effect = api.NsdkError("private")
+        with self.assertRaises(stubs.UpdateFailed):
+            await self.co._async_update_data()
+        self.script(source=2, volume=12)
+        self.co.data = await self.co._async_update_data()
+        timeout = api.NsdkConnectionError("private")
+        timeout.__cause__ = TimeoutError("private")
+        self.client.modify_queue.side_effect = timeout
+        with patch.object(events.asyncio, "sleep", side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.listener._run()
+        diag = await async_get_config_entry_diagnostics(self.hass, self.entry)
+        counters = diag["polls_since_setup"]
+        self.assertEqual(counters["total"], 3)
+        self.assertEqual(counters["with_errors"], 2)
+        self.assertEqual(counters["failed_updates"], 1)
+        self.assertIsNotNone(counters["last_issue"])
+        self.assertEqual(diag["events"]["last_failure_type"], "TimeoutError")
+        self.assertIsNotNone(diag["events"]["last_failure_time"])
+        self.assertNotIn("private", str(diag))
+        self.assertFalse(diag["last_poll"]["failed_keys"])
+
     async def test_single_timeout_preserves_other_reads_and_old_volume(self):
         self.script(source=0, volume=api.NsdkConnectionError("slow"), eq_9=-2.5)
         data = await self.co._async_update_data()
@@ -141,6 +298,7 @@ class StabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.co._poll_in_flight)
         self.script(source=3)
         self.assertEqual((await self.co._async_update_data())["source"], 3)
+        self.assertEqual(self.co.poll_count, 1)
 
     async def test_push_during_failed_poll_is_reachability_evidence(self):
         async def read(path):
@@ -149,6 +307,137 @@ class StabilityTests(unittest.IsolatedAsyncioTestCase):
 
         self.client.read.side_effect = read
         self.assertEqual((await self.co._async_update_data())["volume"], 32)
+
+    @staticmethod
+    def stream(protocol, app=None, state="playing"):
+        meta = {"serviceID": protocol, "externalAppName": app}
+        return {
+            "state": state,
+            "trackRoles": {"mediaData": {"metaData": meta}},
+        }
+
+    def check_unknown_position(self):
+        self.assertIsNone(self.player.media_position)
+        self.assertIsNone(self.player.media_position_updated_at)
+        self.assertTrue(self.co.last_update_success)
+
+    async def test_airplay_switch_drops_old_time_from_push_and_accepts_zero(self):
+        self.co.apply_update(player=self.stream("spotify"), play_time=100570)
+        self.assertEqual(self.player.media_position, 100.57)
+        self.assertTrue(self.listener._apply([
+            {"path": const.PLAYER_DATA_PATH, "itemValue": self.stream("airplay")},
+            {"path": const.PLAY_TIME_PATH, "itemValue": api.encode(-1)},
+        ]))
+        self.check_unknown_position()
+        self.assertTrue(self.listener._apply([
+            {"path": const.PLAY_TIME_PATH, "itemValue": api.encode(0)}
+        ]))
+        self.assertEqual(self.player.media_position, 0.0)
+        self.assertIsNotNone(self.player.media_position_updated_at)
+
+    async def test_unknown_time_is_a_valid_poll_read_even_without_switch(self):
+        self.co.apply_update(player=self.stream("spotify"), play_time=100570)
+        self.script(player=self.stream("spotify"), play_time=-1)
+        self.co.data = await self.co._async_update_data()
+        self.check_unknown_position()
+        self.assertEqual(self.co.last_poll_reads, 2)
+        self.assertFalse(self.co.last_poll_errors)
+        self.assertEqual(self.co.polls_with_errors, 0)
+        self.script(player=self.stream("spotify"), play_time=4000)
+        self.co.data = await self.co._async_update_data()
+        self.assertEqual(self.player.media_position, 4.0)
+        self.assertIsNotNone(self.player.media_position_updated_at)
+
+    async def test_position_sentinel_is_distinct_from_malformed_event(self):
+        self.co.apply_update(play_time=51000)
+        stamp = self.co.last_updated
+        for bad in (-2, -0.5, None, False, "-1", float("inf"), float("nan")):
+            self.assertFalse(self.listener._apply([
+                {"path": const.PLAY_TIME_PATH, "itemValue": bad}
+            ]))
+            self.assertEqual(self.player.media_position, 51.0)
+            self.assertEqual(self.player.media_position_updated_at, stamp)
+        self.assertTrue(self.listener._apply([
+            {"path": const.PLAY_TIME_PATH, "itemValue": -1.0}
+        ]))
+        self.check_unknown_position()
+
+    async def test_player_push_without_time_invalidates_old_protocol_or_cast_app(self):
+        self.co.apply_update(player=self.stream("spotify"), play_time=58000)
+        self.co.apply_update(player=self.stream("googlecast", "Spotify"))
+        self.check_unknown_position()
+        self.co.apply_update(play_time=4300)
+        self.co.apply_update(player=self.stream("googlecast", "YouTube Music"))
+        self.check_unknown_position()
+
+    async def test_missing_position_after_service_change_during_poll(self):
+        self.co.apply_update(player=self.stream("spotify"), play_time=58000)
+        self.script(player=self.stream("airplay"), play_time=api.NsdkError("busy"))
+        self.co.data = await self.co._async_update_data()
+        self.check_unknown_position()
+        self.assertIn("play_time", self.co.last_poll_errors)
+
+    async def test_same_stream_pause_or_read_timeout_keeps_position(self):
+        self.co.apply_update(player=self.stream("spotify"), play_time=2500)
+        stamp = self.co.last_updated
+        self.script(player=self.stream("SPOTIFY", state="paused"),
+                    play_time=api.NsdkError("busy"))
+        self.co.data = await self.co._async_update_data()
+        self.assertEqual(self.player.media_position, 2.5)
+        self.assertEqual(self.player.media_position_updated_at, stamp)
+
+    async def test_position_events_follow_queue_order_across_stream_boundary(self):
+        self.co.apply_update(player=self.stream("spotify"), play_time=58000)
+        self.listener._apply([
+            {"path": const.PLAY_TIME_PATH, "itemValue": 59000},
+            {"path": const.PLAYER_DATA_PATH, "itemValue": self.stream("airplay")},
+        ])
+        self.check_unknown_position()
+        self.listener._apply([
+            {"path": const.PLAYER_DATA_PATH, "itemValue": self.stream("spotify")},
+            {"path": const.PLAY_TIME_PATH, "itemValue": 4200},
+        ])
+        self.assertEqual(self.player.media_position, 4.2)
+        self.assertIsNotNone(self.player.media_position_updated_at)
+
+    async def test_new_protocol_and_fresh_time_arrive_together(self):
+        self.co.apply_update(player=self.stream("spotify"), play_time=58000)
+        self.co.apply_update(player=self.stream("airplay"), play_time=9000)
+        self.assertEqual(self.player.media_position, 9.0)
+        self.assertIsNotNone(self.player.media_position_updated_at)
+
+    async def test_old_poll_cannot_restore_position_after_switch_or_sentinel(self):
+        for update in ({"player": self.stream("airplay")}, {"play_time": -1}):
+            self.co.apply_update(player=self.stream("spotify"), play_time=58000)
+
+            async def read(path):
+                if path == const.PLAY_TIME_PATH:
+                    self.co.apply_update(**update)
+                    return 59000
+                if path == const.PLAYER_DATA_PATH:
+                    return self.stream("spotify")
+                raise api.NsdkPathError("invalidPath")
+
+            self.client.read.side_effect = read
+            self.co.data = await self.co._async_update_data()
+            self.check_unknown_position()
+
+    async def test_fresh_push_during_poll_beats_sentinel_and_provider_change(self):
+        self.co.apply_update(player=self.stream("spotify"), play_time=58000)
+
+        async def read(path):
+            if path == const.PLAY_TIME_PATH:
+                self.co.apply_update(play_time=7000)
+                return -1
+            if path == const.PLAYER_DATA_PATH:
+                return self.stream("airplay")
+            raise api.NsdkPathError("invalidPath")
+
+        self.client.read.side_effect = read
+        self.co.data = await self.co._async_update_data()
+        self.assertEqual(self.player.media_position, 7.0)
+        self.assertIsNotNone(self.player.media_position_updated_at)
+        self.assertFalse(self.co.last_poll_errors)
 
     async def test_unrelated_poll_does_not_change_position_timestamp(self):
         stamp = datetime(2025, 1, 1, tzinfo=UTC)

@@ -7,6 +7,10 @@
 
 Local control for the Fosi Audio S3 network streamer over its own HTTP API.
 
+Version 1.5.5 improves recovery from partial reads, idle event handling,
+volume steps and playback position when switching streams.
+See the [test results and verification steps](STABILITY_REVIEW.md).
+
 The S3 already reaches Home Assistant through Cast and AirPlay, which give you
 transport and volume for whatever they are streaming. Neither can **switch the
 physical input** — HDMI eARC, optical, line in or Bluetooth. That is the gap
@@ -42,6 +46,10 @@ Protocol and service are separate facts, and the device reports both. Casting
 Apple Music reads as protocol "Google Cast", service "Apple Music". AirPlay
 names no app, so the service is genuinely unknown there while the protocol
 still reports.
+
+When the S3 reports an unknown position (`playTime = -1`), Home Assistant
+clears both the position and its timestamp. A stream change also clears
+the old position until the new stream reports one. Zero is valid.
 
 Cast, AirPlay, Roon and the Connect protocols seize the device when something
 streams to them, so they can be reported but not selected. The input select
@@ -216,6 +224,8 @@ successful poll restores availability.
 If updates lag, check `events.subscribed` and whether
 `events.failures_since_setup` keeps increasing. The listener renews its
 subscription periodically, so a single sample can catch a normal renewal.
+Compare `polls_since_setup.total`, `with_errors` and `failed_updates`
+across snapshots to distinguish a partial read from a failed update.
 
 **No log output.** If every line in `home-assistant.log` is WARNING or ERROR,
 your instance is filtering INFO:
@@ -250,7 +260,16 @@ python tests/test_fosi.py
 python tests/test_stability.py
 python -m pip install aiohttp
 python tests/test_http.py
-ruff check custom_components tests
+ruff check custom_components tests tools
+```
+
+For a read-only check of a physical S3, run the following from the
+repository root. Discovery uses local Cast mDNS. If several devices
+match, supply the player's local IPv4 address as the first argument.
+
+```bash
+python -m pip install zeroconf
+python tools/check_s3.py --cycles 3
 ```
 
 ## License

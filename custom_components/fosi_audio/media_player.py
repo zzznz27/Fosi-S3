@@ -285,10 +285,10 @@ class FosiMediaPlayer(FosiSourceEntity, MediaPlayerEntity):
         except NsdkError as exc:
             raise HomeAssistantError(f"Command failed: {exc}") from exc
 
-    def _optimistic_state(self, state: MediaPlayerState) -> None:
+    def _optimistic_state(self, state: MediaPlayerState, revision: int) -> None:
         player = dict(self._player)
         player["state"] = DEVICE_STATE[state]
-        self.coordinator.apply_optimistic(player=player)
+        self.coordinator.predict("player", player, revision)
 
     async def async_media_play(self) -> None:
         # "pause" is a toggle, so playing again would pause. Guard on state to
@@ -302,8 +302,9 @@ class FosiMediaPlayer(FosiSourceEntity, MediaPlayerEntity):
             verb = (
                 CONTROL_PLAY if self._controls.get(CONTROL_KEY_PLAY) else CONTROL_TOGGLE
             )
+            revision = self.coordinator.push_id("player")
             await self._async_control(control=verb)
-            self._optimistic_state(MediaPlayerState.PLAYING)
+            self._optimistic_state(MediaPlayerState.PLAYING, revision)
 
     async def async_media_pause(self) -> None:
         async with self.coordinator.command_lock:
@@ -311,8 +312,9 @@ class FosiMediaPlayer(FosiSourceEntity, MediaPlayerEntity):
                 return
             if not self._controls.get(CONTROL_KEY_PAUSE):
                 raise HomeAssistantError("Pause is unavailable for the current source")
+            revision = self.coordinator.push_id("player")
             await self._async_control(control=CONTROL_TOGGLE)
-            self._optimistic_state(MediaPlayerState.PAUSED)
+            self._optimistic_state(MediaPlayerState.PAUSED, revision)
 
     async def async_turn_off(self) -> None:
         """End the streaming session.
@@ -325,8 +327,9 @@ class FosiMediaPlayer(FosiSourceEntity, MediaPlayerEntity):
 
     async def async_media_stop(self) -> None:
         async with self.coordinator.command_lock:
+            revision = self.coordinator.push_id("player")
             await self._async_control(control=CONTROL_STOP)
-            self._optimistic_state(MediaPlayerState.IDLE)
+            self._optimistic_state(MediaPlayerState.IDLE, revision)
 
     async def async_media_next_track(self) -> None:
         async with self.coordinator.command_lock:
@@ -341,11 +344,12 @@ class FosiMediaPlayer(FosiSourceEntity, MediaPlayerEntity):
 
     async def async_mute_volume(self, mute: bool) -> None:
         async with self.coordinator.command_lock:
+            revision = self.coordinator.push_id("mute")
             try:
                 await self.coordinator.client.write(MUTE_PATH, mute)
             except NsdkError as exc:
                 raise HomeAssistantError(f"Could not set mute: {exc}") from exc
-            self.coordinator.apply_optimistic(mute=mute)
+            self.coordinator.predict("mute", mute, revision)
 
     async def async_set_volume_level(self, volume: float) -> None:
         if not math.isfinite(volume) or not 0 <= volume <= 1:
@@ -362,12 +366,12 @@ class FosiMediaPlayer(FosiSourceEntity, MediaPlayerEntity):
     async def _read_volume(self) -> int:
         """Require a live device reading before calculating an absolute target."""
         co = self.coordinator
-        revision = co.volume_push_id
+        revision = co.push_id("volume")
         try:
             current = await co.client.read(VOLUME_PATH)
         except NsdkError as exc:
             raise HomeAssistantError("Could not verify current volume") from exc
-        if revision != co.volume_push_id:
+        if revision != co.push_id("volume"):
             current = co.data.get("volume")
         if not valid_value("volume", current, co.volume_steps):
             raise HomeAssistantError("Device returned an invalid volume")
@@ -391,11 +395,10 @@ class FosiMediaPlayer(FosiSourceEntity, MediaPlayerEntity):
             await self._async_write_volume(target)
 
     async def _async_write_volume(self, target: int) -> None:
-        revision = self.coordinator.volume_push_id
+        revision = self.coordinator.push_id("volume")
         try:
             await self.coordinator.client.write(VOLUME_PATH, target)
         except NsdkError as exc:
             raise HomeAssistantError(f"Could not set volume: {exc}") from exc
         self._volume_settle_until = time.monotonic() + VOLUME_SETTLE_SECONDS
-        if revision == self.coordinator.volume_push_id:
-            self.coordinator.apply_optimistic(volume=target)
+        self.coordinator.predict("volume", target, revision)

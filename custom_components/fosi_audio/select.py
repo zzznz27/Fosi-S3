@@ -90,8 +90,11 @@ class FosiOutputModeSelect(FosiEntity, SelectEntity):
         if path is None:
             raise HomeAssistantError(f"Unknown output mode {option!r}")
         async with self.coordinator.command_lock:
+            revision = self.coordinator.push_id("output_mode")
             try:
                 await self.coordinator.client.activate(path)
             except NsdkError as exc:
                 raise HomeAssistantError(f"Could not set output mode: {exc}") from exc
-            self.coordinator.apply_optimistic(output_mode=option == OUTPUT_MODE_OPTICAL)
+            self.coordinator.predict(
+                "output_mode", option == OUTPUT_MODE_OPTICAL, revision
+            )

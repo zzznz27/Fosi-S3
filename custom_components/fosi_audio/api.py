@@ -61,11 +61,7 @@ class NsdkPathError(NsdkError):
 
 
 class NsdkUnsupportedError(NsdkError):
-    """Answered HTTP, but exposes no node we recognise.
-
-    Distinct from NsdkError because this one is permanent - retrying will not
-    turn a non-StreamSDK box into a StreamSDK box.
-    """
+    """The server currently exposes none of the known identity paths."""
 
 
 def encode(value: Any) -> dict[str, Any]:
@@ -224,15 +220,16 @@ class NsdkClient:
     async def poll_queue(self, queue_id: str, timeout_ms: int = 30000) -> Any:
         """Long-poll a queue. Returns a list of events, or None on expiry.
 
-        The device holds the connection open for up to timeout_ms, so the
-        HTTP timeout has to exceed it or every idle poll looks like a
-        failure. Deliberately does not use self._timeout.
+        The Python client accepts milliseconds. On the S3, pollQueue uses
+        whole seconds on the wire. Round up and allow a transport margin
+        so an idle device can return an empty list before the HTTP deadline.
         """
+        seconds = max(1, (timeout_ms + 999) // 1000)
         return await self._request(
             self._url(
-                "/event/pollQueue", {"queueId": queue_id, "timeout": str(timeout_ms)}
+                "/event/pollQueue", {"queueId": queue_id, "timeout": str(seconds)}
             ),
-            timeout=timeout_ms / 1000 + POLL_TIMEOUT_MARGIN,
+            timeout=seconds + POLL_TIMEOUT_MARGIN,
         )
 
     async def get_rows(
@@ -278,43 +275,48 @@ class NsdkClient:
         payload = encode(value) if value is not None else {}
         return await self.set_data(path, payload, "activate")
 
-    async def _read_first(self, paths: tuple[str, ...]) -> tuple[Any, bool]:
-        """Read the first of `paths` that exists.
-
-        Returns (value, existed). `existed` distinguishes "the node is there
-        and happens to be empty" from "no such node", which matters because
-        the second is what tells us this is not a StreamSDK device.
-        """
-        for path in paths:
-            try:
-                return await self.read(path), True
-            except NsdkPathError:
-                continue
-        return None, False
-
     async def async_verify(self) -> dict[str, Any]:
-        """Collect device identity, and confirm this really is StreamSDK.
-
-        getData raises invalidPath for a node that does not exist and returns
-        quietly for one that does, which makes it an existence oracle. So the
-        test is not "did we get a model name" - firmware builds disagree about
-        node names - but "did *any* known node resolve at all".
-        """
-        info: dict[str, Any] = {}
-        found = False
+        """Require usable identity data while tolerating missing metadata."""
+        info: dict[str, Any] = dict.fromkeys(IDENTITY_PATHS)
+        failure: NsdkError | None = None
         try:
             async with asyncio.timeout(VERIFY_TIMEOUT):
                 for key, paths in IDENTITY_PATHS.items():
-                    value, exists = await self._read_first(paths)
-                    info[key] = value
-                    found = found or exists
+                    for path in paths:
+                        try:
+                            value = await self.read(path)
+                        except NsdkPathError:
+                            continue
+                        except NsdkConnectionError:
+                            # Bound the work when the entire device is offline.
+                            raise
+                        except NsdkError as exc:
+                            # A temporary MAC error must never change a device
+                            # from a MAC-based unique ID to a host-based one.
+                            if key == "mac":
+                                raise
+                            failure = exc
+                            continue
+                        if isinstance(value, str) and value.strip():
+                            info[key] = value.strip()
+                        elif key in ("serial", "sw_version") and type(value) is int:
+                            info[key] = str(value)
+                        elif value is None or value == "":
+                            continue
+                        elif key == "mac":
+                            raise NsdkError("Malformed device MAC response")
+                        else:
+                            continue
+                        break
         except TimeoutError as exc:
             raise NsdkConnectionError(
                 f"{self._host} did not finish the identity probe in "
                 f"{VERIFY_TIMEOUT:.0f}s"
             ) from exc
 
-        if not found:
+        if not any(info.values()):
+            if failure is not None:
+                raise failure
             raise NsdkUnsupportedError(
                 "responded, but exposes no known StreamSDK node"
             )
